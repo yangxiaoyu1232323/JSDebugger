@@ -9,98 +9,95 @@
 #import "JDEncoding.h"
 @import ObjectiveC.runtime;
 
+// Decode an Objective-C type encoding into a one-shot human readable string.
+// Handles all encodings produced by `@encode(...)` including pointers, SELs,
+// structs, unions, arrays, blocks and bitfields. Used to render ivar values
+// in `jd_logAllProperties`.
+static NSString *JDDescribeIvarValue(id self_, Ivar ivar)
+{
+    const char *type = ivar_getTypeEncoding(ivar);
+    ptrdiff_t offset = ivar_getOffset(ivar);
+    void *base = (void *)((uintptr_t)self_ + offset);
+
+    if (type == NULL || strlen(type) == 0) { return @"<unknown>"; }
+
+    // Bitfield: type encoding looks like "b3" (3-bit field).
+    if (type[0] == 'b') {
+        int bits = atoi(type + 1);
+        return [NSString stringWithFormat:@"<bitfield: %d bits>", bits];
+    }
+
+    JDEncoding enc = JDGetEncoding(type);
+    switch (enc) {
+        case JDEncodingBool:        return [NSString stringWithFormat:@"%d",   *(BOOL *)base];
+        case JDEncodingInt8:        return [NSString stringWithFormat:@"%d",   *(int8_t *)base];
+        case JDEncodingUInt8:       return [NSString stringWithFormat:@"%u",   *(uint8_t *)base];
+        case JDEncodingInt16:       return [NSString stringWithFormat:@"%d",   *(int16_t *)base];
+        case JDEncodingUInt16:      return [NSString stringWithFormat:@"%u",   *(uint16_t *)base];
+        case JDEncodingInt32:       return [NSString stringWithFormat:@"%d",   *(int32_t *)base];
+        case JDEncodingUInt32:      return [NSString stringWithFormat:@"%u",   *(uint32_t *)base];
+        case JDEncodingInt64:       return [NSString stringWithFormat:@"%lld", *(int64_t *)base];
+        case JDEncodingUInt64:      return [NSString stringWithFormat:@"%llu", *(uint64_t *)base];
+        case JDEncodingFloat:       return [NSString stringWithFormat:@"%f",   *(float *)base];
+        case JDEncodingDouble:      return [NSString stringWithFormat:@"%g",   *(double *)base];
+        case JDEncodingLongDouble:  return [NSString stringWithFormat:@"%Lg",  *(long double *)base];
+        case JDEncodingCString: {
+            char *s = *(char **)base;
+            return s ? [NSString stringWithFormat:@"\"%s\"", s] : @"NULL";
+        }
+        case JDEncodingObject: {
+            id value = object_getIvar(self_, ivar);
+            return [NSString stringWithFormat:@"%@", value];
+        }
+        case JDEncodingClass: {
+            Class value = (__bridge Class)(*(void **)base);
+            return value ? NSStringFromClass(value) : @"Nil";
+        }
+        case JDEncodingSEL: {
+            SEL sel = *(SEL *)base;
+            return sel ? [NSString stringWithFormat:@"@selector(%@)", NSStringFromSelector(sel)] : @"NULL";
+        }
+        case JDEncodingPointer:
+            return [NSString stringWithFormat:@"%p (%s)", *(void **)base, type];
+        case JDEncodingBlock: {
+            id block = (__bridge id)(*(void **)base);
+            return block ? [NSString stringWithFormat:@"<block %p>", *(void **)base] : @"NULL";
+        }
+        case JDEncodingStruct: {
+            // Use NSValue's standard description for the bytes so we at least
+            // report the encoding string and a memory dump.
+            NSValue *v = [NSValue valueWithBytes:base objCType:type];
+            return [NSString stringWithFormat:@"<struct %s = %@>", type, v];
+        }
+        case JDEncodingUnion:
+            return [NSString stringWithFormat:@"<union %s>", type];
+        case JDEncodingCArray: {
+            // "[N<type>]" — fish out the count.
+            int count = atoi(type + 1);
+            return [NSString stringWithFormat:@"<C array length=%d, type=%s>", count, type];
+        }
+        case JDEncodingVoid:
+        case JDEncodingUnknown:
+        default:
+            return [NSString stringWithFormat:@"<unsupported type=%s>", type];
+    }
+}
+
 @implementation NSObject (JDRuntimeIntrospection)
 
 - (NSArray<NSString *> *)jd_logAllProperties
 {
-  NSMutableArray<NSString *> *result = @[].mutableCopy;
-  unsigned int count;
-  Ivar *ivars = class_copyIvarList([self class], &count);
-  for (unsigned int i = 0; i < count; i++) {
-    Ivar ivar = ivars[i];
-    
-    const char *name = ivar_getName(ivar);
-    const char *type = ivar_getTypeEncoding(ivar);
-    ptrdiff_t offset = ivar_getOffset(ivar);
-    
-    if (strncmp(type, @encode(char), 1) == 0) {
-      char value = *(char *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %c", name, value]];
+    NSMutableArray<NSString *> *result = @[].mutableCopy;
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList([self class], &count);
+    for (unsigned int i = 0; i < count; i++) {
+        Ivar ivar = ivars[i];
+        const char *name = ivar_getName(ivar);
+        NSString *value = JDDescribeIvarValue(self, ivar);
+        [result addObject:[NSString stringWithFormat:@"%s = %@", name, value]];
     }
-    else if (strncmp(type, @encode(int), 1) == 0) {
-      int value = *(int *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %d", name, value]];
-    }
-    else if (strncmp(type, @encode(short), 1) == 0) {
-      short value = *(short *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %hd", name, value]];
-    }
-    else if (strncmp(type, @encode(long), 1) == 0) {
-      long value = *(long *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %ld", name, value]];
-    }
-    else if (strncmp(type, @encode(long long), 1) == 0) {
-      long long value = *(long long *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %lld", name, value]];
-    }
-    else if (strncmp(type, @encode(unsigned char), 1) == 0) {
-      unsigned char value = *(unsigned char *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %c", name, value]];
-    }
-    else if (strncmp(type, @encode(unsigned int), 1) == 0) {
-      unsigned int value = *(unsigned int *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %u", name, value]];
-    }
-    else if (strncmp(type, @encode(unsigned short), 1) == 0) {
-      unsigned short value = *(unsigned short *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %hu", name, value]];
-    }
-    else if (strncmp(type, @encode(unsigned long), 1) == 0) {
-      unsigned long value = *(unsigned long *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %lu", name, value]];
-    }
-    else if (strncmp(type, @encode(unsigned long long), 1) == 0) {
-      unsigned long long value = *(unsigned long long *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %llu", name, value]];
-    }
-    else if (strncmp(type, @encode(float), 1) == 0) {
-      float value = *(float *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %f", name, value]];
-    }
-    else if (strncmp(type, @encode(double), 1) == 0) {
-      double value = *(double *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %e", name, value]];
-    }
-    else if (strncmp(type, @encode(bool), 1) == 0) {
-      bool value = *(bool *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %d", name, value]];
-    }
-    else if (strncmp(type, @encode(char *), 1) == 0) {
-      char * value = *(char * *)((uintptr_t)self + offset);
-      [result addObject: [NSString stringWithFormat:@"%s = %s", name, value]];
-    }
-    else if (strncmp(type, @encode(id), 1) == 0) {
-      id value = object_getIvar(self, ivar);
-      [result addObject: [NSString stringWithFormat:@"%s = %@", name, value]];
-    }
-    else if (strncmp(type, @encode(Class), 1) == 0) {
-      id value = object_getIvar(self, ivar);
-      [result addObject: [NSString stringWithFormat:@"%s = %@", name, value]];
-    }
-    // todo
-    // SEL
-    // struct
-    // array
-    // union
-    // bit
-    // field of num bits
-    // pointer to type
-  }
-  free(ivars);
-  return [result copy];
+    free(ivars);
+    return [result copy];
 }
 
 @end
-
-
-
