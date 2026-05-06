@@ -57,22 +57,11 @@ JDEncoding JDGetEncoding(const char *c)
 
 static size_t JDSizeOfStruct(NSString *structName)
 {
-    NSDictionary *definition = [JDStruct structDefintion:structName];
-    if (!definition) { return 0; }
-    
     size_t size = 0;
-    
-    for (NSDictionary *info in definition[@"def"]) {
-        NSString *type = info[@"type"];
-        JDEncoding encoding = JDGetEncoding(type.UTF8String);
-        if (encoding == JDEncodingStruct) {
-            size += JDSizeOfStruct([type stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"{}"]]);
-        } else {
-            size += JDSizeOfEncoding(encoding, nil);
-        }
+    if (JDGetStructLayout(structName, &size, NULL, nil)) {
+        return size;
     }
-    
-    return size;
+    return 0;
 }
 
 size_t JDSizeOfEncoding(JDEncoding encoding, NSString *structName)
