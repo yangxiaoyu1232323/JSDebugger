@@ -144,7 +144,7 @@ Here we list all features currently supported by **JSDebugger**:
 - [x] Playground
 - [x] Data Structes: `primitive types`, `object`, `class`, `struct` (Partially)
 - [x] Choose  
-- [x] Introspect (Partially)
+- [x] Introspect
 - [ ] Customized Struct
 - [x] Getter 
 - [x] VA_LIST
