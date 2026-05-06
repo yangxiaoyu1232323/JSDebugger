@@ -12,6 +12,8 @@
 #import "JDPointer4JS.h"
 #import "JDInstance4JS.h"
 #import "JDMethod4JS.h"
+#import "JDBlock4JS.h"
+#import "JDBlock.h"
 #import "JDMethodBridge.h"
 #import "JDJSTypeToOCType.h"
 #import "JDStruct.h"
@@ -171,6 +173,15 @@ static void JDSetJSValueToAddress(JDEncoding encoding, JSContextRef ctx,  JSValu
         } else if (JSValueIsObjectOfClass(ctx, value, JDPointer4JS())) {
             void *pointerValue = JSObjectGetPrivate((JSObjectRef)value);
             *(void **)dst = pointerValue;
+        } else if (JSValueIsObjectOfClass(ctx, value, JDBlock4JS())) {
+            void *blk = JSObjectGetPrivate((JSObjectRef)value);
+            *(void **)dst = blk;
+        } else if (encoding == JDEncodingBlock && JSObjectIsFunction(ctx, (JSObjectRef)value)) {
+            // Caller passed a bare JS function for a block parameter without
+            // wrapping it via block(). We don't know the precise signature,
+            // so reject explicitly to avoid silent crashes inside libffi.
+            *(void **)dst = NULL;
+            NSLog(@"[JSDebugger] cannot pass a plain JS function as a block; wrap it via block(fn, signature) first");
         } else {
             // plain object
             NSDictionary *dict = JDConvertJSValueToNSObject(ctx, value);
@@ -345,8 +356,11 @@ return JSValueMakeNumber(ctx, v); \
         }
             
         case JDEncodingBlock:
-            // @SatanWoo:Block Has Not Been Supported Yet
-            return JSValueMakeNull(ctx);
+        {
+            id block = (__bridge id)(*(void **)src);
+            if (!block) { return JSValueMakeNull(ctx); }
+            return JDWrapOCBlockAsJSValue(ctx, block);
+        }
         default:
             return JSValueMakeUndefined(ctx);
     }
