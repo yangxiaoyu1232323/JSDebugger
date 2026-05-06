@@ -92,6 +92,21 @@ Then you will make some operation on it:
 	var view = vc.view();
 	view.backgroundColor = UIColor.orangeColor();
 
+### Customized Struct
+
+In addition to the built-in `CGRect`, `CGPoint` and `CGSize`, you can register your own C structs from JavaScript and then pass / receive them just like any other primitive:
+
+	defineStruct("MyRange", [
+	    {type:"q", keyword:"location"},
+	    {type:"q", keyword:"length"}
+	]);
+
+	var r = obj.someMethodReturningMyRange();
+	r.location = 10;
+	obj.consumeMyRange_(r);
+
+The `type` strings follow the standard Objective-C type encoding (`i`, `q`, `d`, `F`, `^`, `@`, ...). Nested structs are referenced as `"{StructName}"`. Field offsets respect natural C alignment so structs with mixed-width fields (e.g. `int + double`) work correctly.
+
 ## Playground
 
 We provide you with a mechanism to debug instantly with the help of **JSDebugger Playground**
@@ -142,10 +157,10 @@ Here we list all features currently supported by **JSDebugger**:
 - [x] Instance Property 
 - [x] Custom Setter
 - [x] Playground
-- [x] Data Structes: `primitive types`, `object`, `class`, `struct` (Partially)
+- [x] Data Structes: `primitive types`, `object`, `class`, `struct`
 - [x] Choose  
 - [x] Introspect (Partially)
-- [ ] Customized Struct
+- [x] Customized Struct
 - [x] Getter 
 - [x] VA_LIST
 - [x] Associate Object

@@ -86,18 +86,119 @@ static ffi_type *JDConvertStructToFFI(NSString *structName)
         } else {
             sub_types[i] = JDConvertEncodingToFFI(JDGetEncoding([typeName cStringUsingEncoding:NSASCIIStringEncoding]));
         }
-        
-        type->size += sub_types[i]->size;
     }
-    
+
     sub_types[subTypeCount] = NULL;
     type->elements = sub_types;
+
+    // Prefer a properly-aligned size from JDGetStructLayout so the caller can
+    // safely allocate a buffer of `type->size` before libffi prepares the cif.
+    size_t alignedSize = 0;
+    size_t alignment = 0;
+    if (JDGetStructLayout(structName, &alignedSize, &alignment, nil)) {
+        type->size = alignedSize;
+        type->alignment = (unsigned short)alignment;
+    } else {
+        // Fall back to the naive sum of subtype sizes.
+        size_t total = 0;
+        for (NSUInteger i = 0; i < subTypeCount; i++) {
+            total += sub_types[i]->size;
+        }
+        type->size = total;
+    }
     return type;
 }
 
-static void JDSetJSValueToAddress(JDEncoding encoding, JSContextRef ctx,  JSValueRef value, void *dst)
+static void JDWriteFieldFromNumber(JDEncoding encoding, NSNumber *num, void *dst)
 {
-    
+    if (!num || ![num isKindOfClass:[NSNumber class]]) {
+        // Best-effort: zero the slot so we don't leak garbage from the stack.
+        size_t size = JDSizeOfEncoding(encoding, nil);
+        if (size > 0) memset(dst, 0, size);
+        return;
+    }
+    switch (encoding) {
+        case JDEncodingBool:        *(bool *)dst        = [num boolValue];     break;
+        case JDEncodingInt8:        *(int8_t *)dst      = [num charValue];     break;
+        case JDEncodingUInt8:       *(uint8_t *)dst     = [num unsignedCharValue]; break;
+        case JDEncodingInt16:       *(int16_t *)dst     = [num shortValue];    break;
+        case JDEncodingUInt16:      *(uint16_t *)dst    = [num unsignedShortValue]; break;
+        case JDEncodingInt32:       *(int32_t *)dst     = [num intValue];      break;
+        case JDEncodingUInt32:      *(uint32_t *)dst    = [num unsignedIntValue]; break;
+        case JDEncodingInt64:       *(int64_t *)dst     = [num longLongValue]; break;
+        case JDEncodingUInt64:      *(uint64_t *)dst    = [num unsignedLongLongValue]; break;
+        case JDEncodingFloat:       *(float *)dst       = [num floatValue];    break;
+        case JDEncodingDouble:
+        case JDEncodingLongDouble:  *(double *)dst      = [num doubleValue];   break;
+        default: break;
+    }
+}
+
+// Recursively populate a struct memory region from a dictionary using its
+// registered definition. This is the generic counterpart of the special-cased
+// CGRect/CGPoint/CGSize logic that already existed.
+static BOOL JDFillStructFromDict(NSString *structName, NSDictionary *dict, void *dst)
+{
+    NSDictionary *definition = [JDStruct structDefintion:structName];
+    if (!definition) { return NO; }
+    NSArray *defs = definition[@"def"];
+
+    NSMutableArray<NSNumber *> *offsets = [NSMutableArray arrayWithCapacity:defs.count];
+    if (!JDGetStructLayout(structName, NULL, NULL, offsets)) { return NO; }
+    if (offsets.count != defs.count) { return NO; }
+
+    for (NSUInteger i = 0; i < defs.count; i++) {
+        NSDictionary *info = defs[i];
+        NSString *keyword = info[@"keyword"];
+        NSString *type = info[@"type"];
+        size_t offset = (size_t)[offsets[i] unsignedLongLongValue];
+        void *fieldDst = (void *)((uintptr_t)dst + offset);
+        id value = dict[keyword];
+
+        if ([type containsString:@"{"] && [type containsString:@"}"]) {
+            NSString *subName = [type stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"{}"]];
+            if ([value isKindOfClass:[NSDictionary class]]) {
+                if (!JDFillStructFromDict(subName, value, fieldDst)) {
+                    return NO;
+                }
+            } else {
+                size_t subSize = 0;
+                if (JDGetStructLayout(subName, &subSize, NULL, nil) && subSize > 0) {
+                    memset(fieldDst, 0, subSize);
+                }
+            }
+            continue;
+        }
+
+        JDEncoding enc = JDGetEncoding(type.UTF8String);
+        switch (enc) {
+            case JDEncodingObject:
+            case JDEncodingClass:
+            case JDEncodingBlock:
+            case JDEncodingSEL:
+            case JDEncodingPointer:
+            case JDEncodingCString: {
+                if ([value isKindOfClass:[NSValue class]]) {
+                    *(void **)fieldDst = [(NSValue *)value pointerValue];
+                } else if (value && value != [NSNull null]) {
+                    *(void **)fieldDst = (__bridge void *)value;
+                } else {
+                    *(void **)fieldDst = NULL;
+                }
+                break;
+            }
+            default:
+                JDWriteFieldFromNumber(enc, value, fieldDst);
+                break;
+        }
+    }
+    return YES;
+}
+
+static void JDSetJSValueToAddress(JDParameter *parameter, JSContextRef ctx,  JSValueRef value, void *dst)
+{
+    JDEncoding encoding = parameter.encoding;
+
 #define JDSetFallBackToNULL \
         *(void **)dst = (__bridge void *)[NSNull null];
     
@@ -178,7 +279,15 @@ static void JDSetJSValueToAddress(JDEncoding encoding, JSContextRef ctx,  JSValu
                 JDSetFallBackToNULL;
                 return;
             }
-            
+
+            // 1) For struct parameters, walk the registered definition.
+            if (encoding == JDEncodingStruct && parameter.paramterName.length > 0) {
+                if (JDFillStructFromDict(parameter.paramterName, dict, dst)) {
+                    return;
+                }
+            }
+
+            // 2) Backwards compatible CGRect/CGPoint/CGSize fast paths.
             BOOL ret = [dict jd_canConvertToRect];
             if (ret) {
                 CGRect rect = [dict jd_rectValue];
@@ -214,61 +323,60 @@ static NSDictionary *JDBuildDictFromStruct(NSString *structName, void *src)
 {
     NSDictionary *defintion = [JDStruct structDefintion:structName];
     if (!defintion) return nil;
-    
+    NSArray *defs = defintion[@"def"];
+
+    NSMutableArray<NSNumber *> *offsets = [NSMutableArray arrayWithCapacity:defs.count];
+    if (!JDGetStructLayout(structName, NULL, NULL, offsets)) { return nil; }
+    if (offsets.count != defs.count) { return nil; }
+
     NSMutableDictionary *result = @{}.mutableCopy;
-    size_t offset = 0;
     
-    for (NSDictionary *info in defintion[@"def"]) {
+    for (NSUInteger i = 0; i < defs.count; i++) {
         @autoreleasepool {
+            NSDictionary *info = defs[i];
             NSString *keyword = info[@"keyword"];
             NSString *type = info[@"type"];
-            JDEncoding encoding = JDGetEncoding(type.UTF8String);
-            if (encoding == JDEncodingStruct) {
-                NSDictionary *subResult = JDBuildDictFromStruct([type stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"{}"]], src + offset);
-                if (subResult) {
-                    [result setObject:subResult forKey:keyword];
-                }
-                offset += JDSizeOfEncoding(encoding, [type stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"{}"]]);
-            } else {
-                size_t size = JDSizeOfEncoding(encoding, nil);
-                void *temp = malloc(sizeof(size));
-                memcpy(temp, src + offset, size);
-                
-                if (encoding == JDEncodingCString || encoding == JDEncodingPointer) {
-                    NSValue *v = [NSValue valueWithBytes:temp objCType:""];
-                    [result setObject:v forKey:keyword];
-                    offset += sizeof(void *);
-                } else {
-                    
-#define JDSetValueToDict(encoding, cast) \
-case encoding: \
-{\
-num = @(*(cast *)temp); \
-offset += sizeof(cast); \
-break;\
-} \
+            size_t offset = (size_t)[offsets[i] unsignedLongLongValue];
+            void *fieldSrc = (void *)((uintptr_t)src + offset);
 
-                    NSNumber *num;
-                    switch (encoding) {
-                            JDSetValueToDict(JDEncodingInt8, int8_t);
-                            JDSetValueToDict(JDEncodingUInt8, uint8_t);
-                            JDSetValueToDict(JDEncodingInt16, int16_t);
-                            JDSetValueToDict(JDEncodingUInt16, uint16_t);
-                            JDSetValueToDict(JDEncodingInt32, int32_t);
-                            JDSetValueToDict(JDEncodingUInt32, uint32_t);
-                            JDSetValueToDict(JDEncodingInt64, int64_t);
-                            JDSetValueToDict(JDEncodingUInt64, uint64_t);
-                            JDSetValueToDict(JDEncodingFloat, float);
-                            JDSetValueToDict(JDEncodingDouble, double);
-                            JDSetValueToDict(JDEncodingLongDouble, double);
-                        default:
-                            break;
-                    }
-                    
-                    if (!num) assert(false);
-                    [result setObject:num forKey:keyword];
-                }
-                free(temp);
+            if ([type containsString:@"{"] && [type containsString:@"}"]) {
+                NSString *subName = [type stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"{}"]];
+                NSDictionary *subResult = JDBuildDictFromStruct(subName, fieldSrc);
+                if (subResult) { [result setObject:subResult forKey:keyword]; }
+                continue;
+            }
+
+            JDEncoding encoding = JDGetEncoding(type.UTF8String);
+            if (encoding == JDEncodingCString || encoding == JDEncodingPointer ||
+                encoding == JDEncodingClass  || encoding == JDEncodingObject  ||
+                encoding == JDEncodingBlock  || encoding == JDEncodingSEL) {
+                void *ptr = *(void **)fieldSrc;
+                [result setObject:[NSValue valueWithPointer:ptr] forKey:keyword];
+                continue;
+            }
+
+#define JDReadValueFromBytes(_encoding, _cast) \
+            case _encoding: { num = @(*(_cast *)fieldSrc); break; }
+
+            NSNumber *num = nil;
+            switch (encoding) {
+                    JDReadValueFromBytes(JDEncodingBool,        bool);
+                    JDReadValueFromBytes(JDEncodingInt8,        int8_t);
+                    JDReadValueFromBytes(JDEncodingUInt8,       uint8_t);
+                    JDReadValueFromBytes(JDEncodingInt16,       int16_t);
+                    JDReadValueFromBytes(JDEncodingUInt16,      uint16_t);
+                    JDReadValueFromBytes(JDEncodingInt32,       int32_t);
+                    JDReadValueFromBytes(JDEncodingUInt32,      uint32_t);
+                    JDReadValueFromBytes(JDEncodingInt64,       int64_t);
+                    JDReadValueFromBytes(JDEncodingUInt64,      uint64_t);
+                    JDReadValueFromBytes(JDEncodingFloat,       float);
+                    JDReadValueFromBytes(JDEncodingDouble,      double);
+                    JDReadValueFromBytes(JDEncodingLongDouble,  double);
+                default: break;
+            }
+
+            if (num) {
+                [result setObject:num forKey:keyword];
             }
         }
     }
@@ -420,7 +528,7 @@ JSValueRef JDCallFunction(JSContextRef ctx, JDMethodBridge *methodBridge,
         
         ffiArgTypes[i + 2] = ffiType;
         void *ffiArgPtr = alloca(ffiType->size);
-        JDSetJSValueToAddress(p.encoding, ctx, arguments[i], ffiArgPtr);
+        JDSetJSValueToAddress(p, ctx, arguments[i], ffiArgPtr);
         ffiArgs[i + 2] = ffiArgPtr;
     }
     
