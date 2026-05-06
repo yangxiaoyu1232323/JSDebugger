@@ -74,6 +74,32 @@ The running context of **JSDebugger** is totally the same as an ordinary JavaScr
 	var z = {name:'haha', age:15, data:k};
 	
 
+### Blocks
+
+Blocks work in both directions:
+
+**OC -> JS**: any Objective-C method that returns a block (or whose property is a block) is auto-wrapped as a JS callable. You can then invoke it directly:
+
+	var fetch = obj.makeFetcher();   // returns ^id(NSString *)
+	var data = fetch("https://example.com");
+
+**JS -> OC**: JavaScript functions don't carry a type signature, so to pass one to an OC method that expects a block you must wrap it via the built-in `block(fn, signature)` helper. The `signature` is a regular Objective-C type-encoding string where the first argument is the block itself (`@?`):
+
+	var cb = block(function (resp, err) {
+	    NSLog("got %@ / %@", resp, err);
+	}, "v@?@@");
+
+	api.fetchWithCompletion_(cb);
+
+A few common signatures:
+
+- `"v@?"`            — `^void()`
+- `"v@?@"`           — `^void(id)`
+- `"@@?@"`           — `^id(id)`
+- `"v@?d"`           — `^void(double)`
+
+Both directions are implemented on top of libffi closures, so blocks of any (primitive / object / pointer) signature are supported. Struct / union arguments inside blocks are not yet supported.
+
 ## Plugin
 
 Excluded from the core functions provided with **JSDebugger**, we develop plugin mechanism for you to enhance the ability that **JSDebugger** able to cover.
@@ -149,7 +175,7 @@ Here we list all features currently supported by **JSDebugger**:
 - [x] Getter 
 - [x] VA_LIST
 - [x] Associate Object
-- [ ] Block
+- [x] Block
 - [x] C Pointer
 
 ## What's Next
